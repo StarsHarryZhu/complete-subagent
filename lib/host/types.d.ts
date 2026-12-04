@@ -54,6 +54,43 @@ export interface AgentLike {
             }): () => void;
         };
     };
+    /** Its model for the next step (`AgentModel`); missing before 0.2.2-alpha.2. */
+    readonly model?: {
+        select(selection: {
+            readonly provider: string;
+            readonly model: string;
+            readonly reasoningEffort?: string;
+        }): void;
+    };
+}
+/** `LlmFailure`: why a model request failed, as a turn ending records it. */
+export interface LlmFailureLike {
+    readonly message: string;
+    readonly code: string;
+    readonly status?: number;
+}
+/** One session event, as `session/event` delivers it; only the fields read here. */
+export interface SessionEventLike {
+    readonly type: string;
+    readonly data?: {
+        readonly reason?: {
+            readonly kind: string;
+            readonly error?: LlmFailureLike;
+        };
+    };
+}
+/**
+ * `ctx.sessionController` on 0.2.1-rc.5, which has no `agent.model`: its
+ * internal agent controller records a selection for an agent's next request.
+ */
+export interface SessionControllerLike {
+    readonly agents?: {
+        selectForNextRequest?(agent: AgentLike, selection: {
+            readonly provider: string;
+            readonly model: string;
+            readonly reasoningEffort?: string;
+        }): void;
+    };
 }
 /** `ctx.agents` (`AgentRegistry` of `@deepseek-ai/dsh-agent`): live agents by id. */
 export interface AgentsLike {
@@ -182,3 +219,7 @@ export declare const ANSWER_TOOL = "answer_write_request";
 export declare const GRANT_TOOL = "grant_write_access";
 /** The parent's tool for taking grants back. */
 export declare const REVOKE_TOOL = "revoke_write_access";
+/** The parent's tool for recording what it found out about a model. */
+export declare const NOTES_TOOL = "model_notes_set";
+/** The parent's tool for moving a child to another model. */
+export declare const SWITCH_TOOL = "switch_child_model";

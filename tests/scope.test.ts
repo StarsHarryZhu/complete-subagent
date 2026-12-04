@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { presetScope, sessionPreset } from '../src/host/scope.ts'
-import { readChildPreset, readOwnModel, readPresets } from '../src/shared/settings.ts'
+import { claimPresets, isClaimed, presetScope, sessionPreset } from '../src/host/scope.ts'
+import { readChildPreset, readMaxDepth, readOwnModel, readPresets } from '../src/shared/settings.ts'
 import type { AgentPresetsLike, SessionLike, SessionProjectionsLike } from '../src/host/types.ts'
 import { parentAgent } from './helpers.ts'
 
@@ -43,6 +43,17 @@ describe('readChildPreset', () => {
     expect(readChildPreset('  ')).toBeUndefined()
     expect(readChildPreset(undefined)).toBeUndefined()
     expect(readChildPreset(['dsh-assisstant-worker'])).toBeUndefined()
+  })
+})
+
+describe('readMaxDepth', () => {
+  it('keeps a whole number above 0 and reads anything else as the host\'s limit', () => {
+    expect(readMaxDepth(2)).toBe(2)
+    expect(readMaxDepth(0)).toBeUndefined()
+    expect(readMaxDepth(-1)).toBeUndefined()
+    expect(readMaxDepth(1.5)).toBeUndefined()
+    expect(readMaxDepth('2')).toBeUndefined()
+    expect(readMaxDepth(undefined)).toBeUndefined()
   })
 })
 
@@ -98,6 +109,20 @@ describe('presetScope', () => {
       expect(serves(session('c'))).toBe(false)
     })
   }
+
+  it('leaves the presets an embedded copy claimed to it, until the claim ends', () => {
+    const sources = current({ a: 'dsh-assisstant', b: 'standard', c: null })
+    const serves = presetScope([], sources)
+    const first = claimPresets(['dsh-assisstant'])
+    const second = claimPresets(['dsh-assisstant', 'other'])
+    expect([serves(session('a')), serves(session('b')), serves(session('c'))]).toEqual([false, true, true])
+    // The embedded copy itself lists its presets, so its own claim does not touch it.
+    expect(presetScope(['dsh-assisstant'], sources)(session('a'))).toBe(true)
+    first()
+    expect(isClaimed(session('a'), sources)).toBe(true)
+    second()
+    expect(serves(session('a'))).toBe(true)
+  })
 
   it('serves nothing when the preset cannot be read', () => {
     const none = { agentPresets: () => undefined, sessionProjections: () => undefined }

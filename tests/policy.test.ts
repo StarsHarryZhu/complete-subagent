@@ -211,6 +211,22 @@ describe('patchResolve', () => {
     expect(service?.resolve({ session }).workspaceRoot).toBe('/project')
   })
 
+  it('passes everything through once restored, also under a later wrapper that outlives it', () => {
+    class Plain {
+      resolve(_request: SandboxPolicyRequest = {}): SandboxPolicy {
+        return { mode: 'workspace-write', workspaceRoot: '/project' }
+      }
+    }
+    const service = new Plain()
+    const first = patchResolve(service, policy => ({ ...policy, workspaceRoot: '/first' }))
+    const second = patchResolve(service, policy => ({ ...policy, additionalWritableRoots: ['/second'] }))
+    expect(service.resolve()).toEqual({ mode: 'workspace-write', workspaceRoot: '/first', additionalWritableRoots: ['/second'] })
+    first()
+    expect(service.resolve()).toEqual({ mode: 'workspace-write', workspaceRoot: '/project', additionalWritableRoots: ['/second'] })
+    second()
+    expect(service.resolve()).toEqual({ mode: 'workspace-write', workspaceRoot: '/project' })
+  })
+
   it('refuses a service without a prototype method', () => {
     const own = { resolve: () => ({ mode: 'read-only', workspaceRoot: '/' }) }
     expect(() => patchResolve(Object.create(null) as object, policy => policy)).toThrow(/not supported/u)

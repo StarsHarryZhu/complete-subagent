@@ -12,12 +12,19 @@
  * model is the first one, an effort-only call sets that model's effort, and an
  * omitted effort never comes from the parent, even when the parent runs the
  * same model. An empty list leaves the rules above.
+ *
+ * The description lists each model with its note from the model notes table
+ * (`notes.ts`), names the models without one, and tells the parent to have
+ * those researched by a child with web search and to record what it finds.
  * @module complete-subagent/host/models
  */
 
 import { modelKey } from '../shared/settings.ts'
 import type { ChildModel } from '../shared/settings.ts'
+import { STALE_DAYS, WORK_KINDS } from './notes.ts'
+import type { ModelNote } from './notes.ts'
 import type { AgentLike, LlmLike, RouteLike } from './types.ts'
+import { NOTES_TOOL } from './types.ts'
 
 /** A route with its provider and model known. */
 export interface Route {
@@ -47,6 +54,19 @@ export function routeOf(agent: AgentLike): Route | undefined {
     model: source.model,
     ...source.reasoningEffort === undefined ? {} : { reasoningEffort: source.reasoningEffort },
   }
+}
+
+/**
+ * The efforts a child on one model may run: the listed ones, else every one the model advertises.
+ * @param route - the model.
+ * @param listed - the efforts the settings list for it.
+ * @param llm - the LLM runtime.
+ * @param signal - aborts the lookup.
+ * @returns the effort ids, empty for a model without selectable efforts.
+ */
+export async function offeredEfforts(route: { readonly provider: string; readonly model: string }, listed: readonly string[], llm: LlmLike, signal?: AbortSignal): Promise<readonly string[]> {
+  if (listed.length > 0) return listed
+  return (await llm.resolveModelInfo(route.provider, route.model, signal)).reasoning?.efforts.map(item => item.id) ?? []
 }
 
 /** The choices as one line for an error message. */
@@ -102,9 +122,7 @@ export async function chooseRoute(options: {
   if (llm === undefined) throw new Error('The child model cannot be checked because the `llm` service is unavailable.')
   let chosen = effort
   if (effort !== undefined) {
-    const offered = allowed.length > 0
-      ? allowed
-      : (await llm.resolveModelInfo(route.provider, route.model, options.signal)).reasoning?.efforts.map(item => item.id) ?? []
+    const offered = await offeredEfforts(route, allowed, llm, options.signal)
     if (!offered.includes(effort)) {
       throw new Error(offered.length === 0
         ? `${key} has no selectable reasoning effort; omit \`reasoning_effort\`.`
@@ -125,31 +143,81 @@ export async function chooseRoute(options: {
   return { provider: route.provider, model: route.model, ...chosen === undefined ? {} : { reasoningEffort: chosen } }
 }
 
+/** Text as a sentence: trimmed, with a closing full stop when it has no closing mark. */
+function sentence(text: string): string {
+  const trimmed = text.trim()
+  return /[.!?。！？]$/u.test(trimmed) ? trimmed : `${trimmed}.`
+}
+
+/**
+ * One model's note as the line under its entry.
+ * @param note - the stored note.
+ * @returns the indented line.
+ */
+export function noteLine(note: ModelNote): string {
+  const efforts = WORK_KINDS.flatMap(kind => note.efforts[kind] === undefined ? [] : [`${kind} work ${note.efforts[kind]}`])
+  return [
+    `  Notes (checked ${note.checked}). Strong at: ${sentence(note.strengths)} Weak at: ${sentence(note.weaknesses)}`,
+    ...efforts.length === 0 ? [] : [`Effort: ${efforts.join(', ')}.`],
+  ].join(' ')
+}
+
+/**
+ * What the parent does with the notes: research the models without one, and
+ * choose from them.
+ * @param models - the settings list, not empty.
+ * @param noteOf - the stored note on a model.
+ * @returns the paragraph.
+ */
+function notesParagraph(models: readonly ChildModel[], noteOf: (model: string) => ModelNote | undefined): string {
+  const missing = models.map(modelKey).filter(key => noteOf(key) === undefined)
+  const research = 'start one research child that can search the web, beside the real work, and ask it to look up each of these models '
+    + 'in its provider\'s documentation, model card, and pricing and in independent evaluations, and to report its strengths, weaknesses, '
+    + 'speed, and price, and which reasoning effort suits light, normal, and hard work'
+  return [
+    ...missing.length === 0 ? [] : [
+      `No notes yet on ${missing.join(', ')}. The next time you delegate, also ${research}; then record each with \`${NOTES_TOOL}\`. `
+      + 'Until a model has a note, choose by its name.',
+    ],
+    `Choose each child's model and effort from these notes. When no listed model's notes fit a task, do not force the task onto one anyway: `
+    + 'ask your user first, and try a model only with their permission. '
+    + `A note checked more than ${STALE_DAYS} days ago may be out of date: `
+    + `have that model researched again the same way. Record what you learn later, such as a model doing poorly at some kind of work, with \`${NOTES_TOOL}\`.`,
+  ].join('\n')
+}
+
 /**
  * The model-selection paragraph of a delegation tool's description.
  * @param models - the settings list.
  * @param ownModel - false keeps the child off the parent's own model when models are listed.
+ * @param noteOf - the stored note on a model, shown under its entry.
  * @returns the text the parent reads.
  */
-export function describeModels(models: readonly ChildModel[], ownModel = true): string {
+export function describeModels(models: readonly ChildModel[], ownModel = true, noteOf: (model: string) => ModelNote | undefined = () => undefined): string {
   const efforts = (entry: ChildModel): string => entry.reasoningEfforts.length === 0
     ? 'any effort it supports'
     : `efforts ${entry.reasoningEfforts.join(', ')}`
+  const entries = models.flatMap(entry => {
+    const note = noteOf(modelKey(entry))
+    return [`- ${modelKey(entry)}: ${efforts(entry)}`, ...note === undefined ? [] : [noteLine(note)]]
+  })
   if (models.length === 0) {
     return 'Model: the child uses your own model. `reasoning_effort` may be any effort your model supports; omitted, the child keeps your current effort.'
   }
   if (!ownModel) {
     return [
       'Model: the child runs one of these models, never your own. Omit `model` to use the first; `reasoning_effort` applies to the model the child runs.',
-      ...models.map(entry => `- ${modelKey(entry)}: ${efforts(entry)}`),
+      ...entries,
       'An omitted effort uses the model\'s default, or its first listed effort when the default is not listed.',
+      notesParagraph(models, noteOf),
     ].join('\n')
   }
   return [
     'Model: omit `model` to give the child your own model; `reasoning_effort` may then be any effort your model supports '
     + '(only the listed ones if your model is listed below), and an omitted effort keeps your current one.',
     'Other models you may choose with `model`:',
-    ...models.map(entry => `- ${modelKey(entry)}: ${efforts(entry)}`),
+    ...entries,
     'On another model, an omitted effort uses that model\'s default, or its first listed effort when the default is not listed.',
+    notesParagraph(models, noteOf),
   ].join('\n')
 }

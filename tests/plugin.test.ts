@@ -1,7 +1,7 @@
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { apply, inject, name } from '../src/index.ts'
+import { apply, embed, inject, name } from '../src/index.ts'
 import type { CompleteSubagentService } from '../src/index.ts'
 import { currentCall, withinCall } from '../src/host/call-scope.ts'
 import { BindingStore, defaultStoreDirectory } from '../src/host/store.ts'
@@ -62,6 +62,10 @@ function fakeHost(root: string, options: { ownResolve?: boolean; failStart?: boo
   const presets = new Map<string, string>()
   const agents = new Map<string, AgentLike>()
   const filters = new Map<string, Set<string>[]>()
+  // Tools a preset registered in its own scope: its agents see those instead of global ones of the same name.
+  const scopes = new Map<string, Map<string, Registered>>()
+  const seen = (tool: string, agent?: AgentLike): Registered | undefined =>
+    (agent === undefined || scopes.size === 0 ? undefined : scopes.get(presets.get(agent.id) ?? '')?.get(tool)) ?? tools.get(tool)
   const denied = (tool: string, id: string) => (filters.get(id) ?? []).some(filter => filter.has(tool))
   let presetReads = 0
   let projectionReads = 0
@@ -86,7 +90,7 @@ function fakeHost(root: string, options: { ownResolve?: boolean; failStart?: boo
         ctx: {
           tools: {
             restrict({ deny }: { deny: readonly string[] }) {
-              for (const tool of deny) if (!tools.has(tool)) throw new Error(`unknown global tool ${tool}`)
+              for (const tool of deny) if (seen(tool, agent) === undefined) throw new Error(`unknown global tool ${tool}`)
               const filter = new Set(deny)
               filters.set(agent.id, [...filters.get(agent.id) ?? [], filter])
               return () => filters.set(agent.id, (filters.get(agent.id) ?? []).filter(other => other !== filter))
@@ -113,6 +117,7 @@ function fakeHost(root: string, options: { ownResolve?: boolean; failStart?: boo
       const parent = task.parent as AgentLike
       const child: AgentLike = {
         id: spec.childId,
+        ...task.agentOptions === undefined ? {} : { options: task.agentOptions },
         session: { id: spec.childId, header: { id: spec.childId, cwd: parent.session.header.cwd, parentSession: parent.id, origin: 'subagent', delegationDepth: 1 } },
       }
       workingDirectory.directories.set(child.id, task.cwd ?? root)
@@ -128,6 +133,9 @@ function fakeHost(root: string, options: { ownResolve?: boolean; failStart?: boo
     resolveCallConfig: async (config) => { preflights.push(config); return config },
   }
   const services = new Map<string, unknown>()
+  // 0.2.1-rc.5's internal agent controller, the only way to pick a model there.
+  const controllerSelections: [string, unknown][] = []
+  const sessionController = { agents: { selectForNextRequest: (agent: AgentLike, selection: unknown) => { controllerSelections.push([agent.id, selection]) } } }
   const ctx = {
     logger: { warn: (message: string) => warnings.push(message) },
     provide(service: string, value: unknown) {
@@ -148,7 +156,7 @@ function fakeHost(root: string, options: { ownResolve?: boolean; failStart?: boo
     get(service: string) {
       if (failing.has(service)) throw new Error(`${service} failed`)
       const registry = { get: (id: string) => agents.get(id), list: () => [...agents.values()] }
-      return ({ llm, agentPresets, sessionProjections, agents: registry } as Record<string, unknown>)[service]
+      return ({ llm, agentPresets, sessionProjections, agents: registry, ...legacy ? { sessionController } : {} } as Record<string, unknown>)[service]
     },
     tools: {
       register(definition: Registered['definition'], registration: { when?: Registered['when'] } = {}) {
@@ -158,7 +166,7 @@ function fakeHost(root: string, options: { ownResolve?: boolean; failStart?: boo
         tools.set(definition.name, entry)
         return () => { if (tools.get(definition.name) === entry) tools.delete(definition.name) }
       },
-      get: (tool: string, scope?: AgentLike) => scope !== undefined && denied(tool, scope.id) ? undefined : tools.get(tool)?.definition,
+      get: (tool: string, scope?: AgentLike) => scope !== undefined && denied(tool, scope.id) ? undefined : seen(tool, scope)?.definition,
       ...legacy ? {} : { resolve: async () => undefined },
     },
     subagents,
@@ -172,15 +180,48 @@ function fakeHost(root: string, options: { ownResolve?: boolean; failStart?: boo
       getContextOrder: () => 120,
     },
   }
+  /** A preset's own context: what it registers is its agents' only, and goes when it ends. */
+  const presetScope = (preset: string) => {
+    const own = new Map<string, Registered>()
+    const texts = new Map<string, Provider>()
+    const ends: (() => void)[] = []
+    scopes.set(preset, own)
+    return {
+      tools: own,
+      texts,
+      ctx: {
+        ...ctx,
+        effect: (effect: () => () => void) => { ends.push(effect()) },
+        tools: {
+          ...ctx.tools,
+          register(definition: Registered['definition'], registration: { when?: Registered['when'] } = {}) {
+            if (own.has(definition.name)) throw new Error(`duplicate tool ${definition.name} in ${preset}`)
+            own.set(definition.name, { definition, ...legacy ? {} : registration })
+            return () => own.delete(definition.name)
+          },
+        },
+        systemPrompt: {
+          ...ctx.systemPrompt,
+          context(provider: Provider) {
+            texts.set(provider.name, provider)
+            return () => texts.delete(provider.name)
+          },
+        },
+      },
+      end: () => { for (const end of ends.splice(0)) end() },
+    }
+  }
   /** Run a tool call the way the executor does: the body inside tools/execute. */
   const call = async (tool: string, agent: AgentLike, args: unknown): Promise<unknown> => {
-    const registered = tools.get(tool)
+    const registered = seen(tool, agent)
     if (registered === undefined) throw new Error(`${tool} is not registered`)
     const execution: ToolCallLike = { callId: 'call-1', name: tool, arguments: args, agent, signal: new AbortController().signal }
     return listener('tools/execute')(execution, () => registered.definition.execute(args, { ...execution, rootCallId: 'call-1' }))
   }
   return {
-    ctx, warnings, tools, providers, workingDirectory, listener, started, preflights, call, emit, messages, presets, live, failing, filters, services,
+    ctx, presetScope, warnings, tools, providers, workingDirectory, listener, started, preflights, call, emit, messages, presets, live, failing, filters, services, controllerSelections,
+    /** The host puts a settled child away; it comes back through `agent/created`. */
+    putAway: (id: string) => agents.delete(id),
     service: () => services.get('completeSubagent') as CompleteSubagentService,
     agent: (id: string) => agents.get(id) as AgentLike,
     presetReads: () => presetReads,
@@ -188,8 +229,8 @@ function fakeHost(root: string, options: { ownResolve?: boolean; failStart?: boo
     resolve: policyOf,
     text: (provider: string, agent: AgentLike) => providers.get(provider)?.text({ agent }) ?? '',
     visible: (tool: string, agent: AgentLike) => legacy
-      ? tools.has(tool) && !denied(tool, agent.id)
-      : tools.get(tool)?.when?.({ agent }) ?? tools.has(tool),
+      ? seen(tool, agent) !== undefined && !denied(tool, agent.id)
+      : seen(tool, agent)?.when?.({ agent }) ?? seen(tool, agent) !== undefined,
     dispose: () => disposers.reverse().forEach(dispose => dispose()),
   }
 }
@@ -226,7 +267,7 @@ describe('the plugin', () => {
     const host = fakeHost(root)
     apply(host.ctx as never, config() as never)
     const parent = parentAgent('p1', root)
-    expect([...host.tools.keys()].sort()).toEqual(['answer_write_request', 'delegate', 'delegate_fork', 'grant_write_access', 'request_write_access', 'revoke_write_access'])
+    expect([...host.tools.keys()].sort()).toEqual(['answer_write_request', 'delegate', 'delegate_fork', 'grant_write_access', 'model_notes_set', 'request_write_access', 'revoke_write_access', 'switch_child_model'])
     expect(properties(host.tools.get('delegate')?.definition).model).toBeUndefined()
     expect(host.tools.get('delegate')?.definition.description).toMatch(/^Delegate a self-contained task/u)
 
@@ -252,6 +293,9 @@ describe('the plugin', () => {
       ['answer_write_request', true, true],
       ['grant_write_access', true, true],
       ['revoke_write_access', true, true],
+      // Nothing to choose among, so nothing to note or switch to.
+      ['model_notes_set', false, false],
+      ['switch_child_model', false, false],
     ] as const) {
       expect(host.visible(tool, parent), tool).toBe(forParent)
       expect(host.visible(tool, child), tool).toBe(forChild)
@@ -317,6 +361,32 @@ describe('the plugin', () => {
     expect(host.visible('delegate_fork', parent)).toBe(false)
     expect(host.visible('delegate', deep)).toBe(false)
     expect(host.visible('grant_write_access', deep)).toBe(false)
+  })
+
+  it('lets a bundle set its own depth limit over the host\'s, and passes it to the start', async () => {
+    const root = tempDir()
+    const host = fakeHost(root, { providers: ['spawn'] })
+    apply(host.ctx as never, { ...config(), maxDepth: 2 } as never)
+    const parent = parentAgent('p1', root)
+    const child: AgentLike = { ...childAgent('c1', parent), session: { id: 'c1', header: { id: 'c1', origin: 'subagent', parentSession: 'p1', delegationDepth: 1 } } }
+    const grandchild: AgentLike = { ...childAgent('g1', child), session: { id: 'g1', header: { id: 'g1', origin: 'subagent', parentSession: 'c1', delegationDepth: 2 } } }
+    expect(host.visible('delegate', parent)).toBe(true)
+    expect(host.visible('delegate', child)).toBe(true)
+    expect(host.visible('grant_write_access', child)).toBe(true)
+    expect(host.visible('delegate', grandchild)).toBe(false)
+    await host.call('delegate', parent, { description: 'x', prompt: 'y', cwd: 'sub' })
+    expect(host.started[0].spec).toMatchObject({ maxDepth: 2 })
+    expect(host.started[0].spec.request).toMatchObject({ maxDepth: 2 })
+  })
+
+  it('keeps the host\'s depth limit when its own is 0', () => {
+    const root = tempDir()
+    const host = fakeHost(root, { providers: ['spawn'] })
+    apply(host.ctx as never, { ...config(), maxDepth: 0 } as never)
+    const parent = parentAgent('p1', root)
+    const child: AgentLike = { ...childAgent('c1', parent), session: { id: 'c1', header: { id: 'c1', origin: 'subagent', parentSession: 'p1', delegationDepth: 1 } } }
+    expect(host.visible('delegate', parent)).toBe(true)
+    expect(host.visible('delegate', child)).toBe(false)
   })
 
   it('forgets the binding when the child fails to start', async () => {
@@ -521,6 +591,187 @@ describe('the plugin', () => {
       await host.call('delegate', onRoute('p1', root), { description: 'd', prompt: 'go' })
       expect(host.started.at(-1)?.spec.request.agentOptions).toBeUndefined()
       expect(host.tools.get('delegate')?.definition.description).toContain('Model: the child uses your own model.')
+    })
+  })
+
+  describe('the model notes table', () => {
+    const MODELS: ChildModel[] = [
+      { provider: 'ds', model: 'pro', reasoningEfforts: [] },
+      { provider: 'ds', model: 'flash', reasoningEfforts: ['low', 'high'] },
+    ]
+    const notesFile = () => join(process.env.DSH_HOME as string, 'plugin-data', 'complete-subagent', 'model-notes.json')
+
+    it('records a checked note, shows it under the model, and keeps it for a later start', async () => {
+      const root = tempDir()
+      const host = fakeHost(root)
+      apply(host.ctx as never, config(MODELS, undefined, 'worker', false) as never)
+      const parent = parentAgent('p1', root)
+      expect(host.visible('model_notes_set', parent)).toBe(true)
+      expect(properties(host.tools.get('model_notes_set')?.definition).model?.enum).toEqual(['ds/pro', 'ds/flash'])
+      expect(host.tools.get('delegate')?.definition.description).toContain('No notes yet on ds/pro, ds/flash.')
+      const definitions = ['delegate', 'delegate_fork', 'model_notes_set'].map(tool => host.tools.get(tool)?.definition)
+
+      const base = { model: 'ds/pro', strengths: 'Deep reasoning', weaknesses: 'Slow and dear' }
+      await expect(host.call('model_notes_set', parent, { ...base, model: 'ds/other' })).rejects.toThrow(/one of \["ds\/pro","ds\/flash"\]/u)
+      await expect(host.call('model_notes_set', parent, { ...base, effort_hard: 'ultra' })).rejects.toThrow(/Choose among: low, high, max/u)
+      await expect(host.call('model_notes_set', parent, { ...base, model: 'ds/flash', effort_light: 'max' })).rejects.toThrow(/Choose among: low, high\./u)
+      await expect(host.call('model_notes_set', parent, { ...base, strengths: 'x'.repeat(601) })).rejects.toThrow(/under 600/u)
+      await expect(host.call('model_notes_set', parent, { ...base, sources: ['file:///etc/passwd'] })).rejects.toThrow(/not an http\(s\) URL/u)
+      expect(existsSync(notesFile())).toBe(false)
+
+      const result = await host.call('model_notes_set', parent, { ...base, effort_light: 'low', effort_hard: 'max', sources: ['https://example.com/pro', 'https://example.com/pro'] })
+      expect(result).toMatchObject({ model: 'ds/pro', checked: expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/u) })
+      const stored = JSON.parse(readFileSync(notesFile(), 'utf8')) as { notes: unknown[] }
+      expect(stored.notes).toEqual([{ ...base, efforts: { light: 'low', hard: 'max' }, sources: ['https://example.com/pro'], checked: (result as { checked: string }).checked }])
+
+      // The same definitions read the note at once: a swapped definition would fail a call still running on the old one.
+      expect(['delegate', 'delegate_fork', 'model_notes_set'].map(tool => host.tools.get(tool)?.definition)).toEqual(definitions)
+      expect(definitions.map((definition, index) => definition === host.tools.get(['delegate', 'delegate_fork', 'model_notes_set'][index] as string)?.definition)).toEqual([true, true, true])
+      const description = host.tools.get('delegate')?.definition.description ?? ''
+      expect(description).toContain('- ds/pro: any effort it supports\n  Notes (checked')
+      expect(description).toContain('Strong at: Deep reasoning. Weak at: Slow and dear. Effort: light work low, hard work max.')
+      expect(description).toContain('No notes yet on ds/flash.')
+      expect(host.visible('model_notes_set', parent)).toBe(true)
+      host.dispose()
+
+      const next = fakeHost(root)
+      apply(next.ctx as never, config(MODELS, undefined, 'worker', false) as never)
+      expect(next.tools.get('delegate')?.definition.description).toContain('Strong at: Deep reasoning.')
+      next.dispose()
+    })
+
+    it('is only for agents that can delegate among listed models', () => {
+      const root = tempDir()
+      const host = fakeHost(root)
+      apply(host.ctx as never, config(MODELS) as never)
+      const parent = parentAgent('p1', root)
+      const deep: AgentLike = { ...childAgent('c1', parent), session: { id: 'c1', header: { id: 'c1', origin: 'subagent', parentSession: 'p1', delegationDepth: 1 } } }
+      expect(host.visible('model_notes_set', parent)).toBe(true)
+      expect(host.visible('model_notes_set', deep)).toBe(false)
+    })
+
+    it('shows a note to a delegation running beside the recording call, which still finishes', async () => {
+      const root = tempDir()
+      const host = fakeHost(root)
+      apply(host.ctx as never, config(MODELS) as never)
+      const parent = parentAgent('p1', root)
+      const [started, recorded] = await Promise.all([
+        host.call('delegate', parent, { description: 'x', prompt: 'y', cwd: 'sub' }),
+        host.call('model_notes_set', parent, { model: 'ds/flash', strengths: 'a', weaknesses: 'b' }),
+      ])
+      expect(started).toMatchObject({ kind: 'activation' })
+      expect(recorded).toMatchObject({ model: 'ds/flash' })
+      expect(host.tools.get('delegate_fork')?.definition.description).toContain('Strong at: a. Weak at: b.')
+    })
+
+    it('works the same on a host without conditional tools (0.2.1-rc.5)', async () => {
+      const root = tempDir()
+      const host = fakeHost(root, { legacy: true })
+      apply(host.ctx as never, config(MODELS, ['router'], 'worker', false) as never)
+      const router = host.live(parentAgent('r1', root), 'router')
+      const other = host.live(parentAgent('o1', root), 'other')
+      await host.emit('agent/created', { agent: router })
+      await host.emit('agent/created', { agent: other })
+      expect(host.visible('model_notes_set', router)).toBe(true)
+      expect(host.visible('model_notes_set', other)).toBe(false)
+      await host.call('model_notes_set', router, { model: 'ds/flash', strengths: 'quick', weaknesses: 'shallow', effort_normal: 'high' })
+      expect(host.tools.get('delegate')?.definition.description).toContain('Effort: normal work high.')
+      expect(host.visible('model_notes_set', router)).toBe(true)
+    })
+  })
+
+  describe('a child stopped by its model', () => {
+    const MODELS: ChildModel[] = [
+      { provider: 'ds', model: 'pro', reasoningEfforts: [] },
+      { provider: 'ds', model: 'flash', reasoningEfforts: ['low', 'high'] },
+    ]
+    const QUOTA = { kind: 'error', error: { code: 'QUOTA', status: 402, message: 'Insufficient Balance' } }
+    const turnEnd = (reason: unknown) => ({ type: 'turn/end', data: { turn: 1, reason } })
+    const selector = () => {
+      const selected: unknown[] = []
+      return { selected, model: { select: (selection: unknown) => { selected.push(selection) } } }
+    }
+
+    async function stopped(options: { legacy?: boolean } = {}) {
+      const root = tempDir()
+      const host = fakeHost(root, options)
+      apply(host.ctx as never, config(MODELS, options.legacy === true ? ['router'] : undefined, 'worker', false) as never)
+      const parent = host.live(parentAgent('p1', root), 'router')
+      await host.emit('agent/created', { agent: parent })
+      await host.call('delegate', parent, { description: 'Long job', prompt: 'go', cwd: 'sub', model: 'ds/pro' })
+      const child = host.agent(host.started[0].spec.childId)
+      await host.emit('session/event', child.session, { type: 'turn/start', data: { turn: 1 } })
+      await host.emit('session/event', child.session, turnEnd(QUOTA))
+      return { host, parent, child }
+    }
+
+    it('tells the parent which model stopped the child and what to do, and the words of any other error', async () => {
+      const { host, parent, child } = await stopped()
+      const text = host.text('complete-subagent:outages', parent)
+      expect(text).toContain(`- Subagent ${child.id} stopped because its model ds/pro cannot serve it now (QUOTA, HTTP 402: Insufficient Balance). Models that refused it: ds/pro.`)
+      expect(text).toContain('Move it with `switch_child_model` to whichever of ds/flash the model notes')
+      expect(text).toContain('When none of them fits, do not force it onto one: ask your user first, and switch only with their permission.')
+      expect(text).toContain('Do not delegate the task again.')
+      expect(host.text('complete-subagent:outages', child)).toBe('')
+
+      await host.emit('session/event', child.session, turnEnd({ kind: 'error', error: { code: 'SERVER', status: 500, message: 'boom' } }))
+      expect(host.text('complete-subagent:outages', parent)).toContain(`# Subagents that failed\n`)
+      expect(host.text('complete-subagent:outages', parent)).toContain(`- Subagent ${child.id}, on ds/pro: SERVER, HTTP 500: boom`)
+      // A turn the user or the parent stopped is no error.
+      await host.emit('session/event', child.session, { type: 'turn/start', data: { turn: 2 } })
+      await host.emit('session/event', child.session, turnEnd({ kind: 'aborted' }))
+      expect(host.text('complete-subagent:outages', parent)).toBe('')
+      await host.emit('session/event', child.session, turnEnd(QUOTA))
+      // The parent resumed it some other way.
+      await host.emit('session/event', child.session, { type: 'turn/start', data: { turn: 2 } })
+      expect(host.text('complete-subagent:outages', parent)).toBe('')
+      const stranger = parentAgent('x1', tempDir())
+      await host.emit('session/event', stranger.session, turnEnd(QUOTA))
+      expect(host.text('complete-subagent:outages', parent)).toBe('')
+    })
+
+    it('moves a live child to the chosen model and wakes it, refusing a model that already refused it', async () => {
+      const { host, parent, child } = await stopped()
+      const spy = selector()
+      Object.assign(child, { model: spy.model })
+      expect(host.visible('switch_child_model', parent)).toBe(true)
+      await expect(host.call('switch_child_model', parent, { agent_id: child.id, model: 'ds/pro' })).rejects.toThrow(/already refused this subagent/u)
+      await expect(host.call('switch_child_model', parent, { agent_id: 'nobody', model: 'ds/flash' })).rejects.toThrow(/not a subagent you started/u)
+      await expect(host.call('switch_child_model', parent, { agent_id: child.id, model: 'ds/flash', reasoning_effort: 'max' })).rejects.toThrow(/Choose one of: low, high/u)
+
+      const result = await host.call('switch_child_model', parent, { agent_id: child.id, model: 'ds/flash', reasoning_effort: 'high', message: 'Keep the draft.' })
+      expect(result).toEqual({ agent_id: child.id, model: 'ds/flash', reasoning_effort: 'high' })
+      expect(spy.selected).toEqual([{ provider: 'ds', model: 'flash', reasoningEffort: 'high' }])
+      expect(host.messages.at(-1)).toBe('[model switch] You now run on ds/flash (effort high), because ds/pro could not serve you. '
+        + 'Continue your task from where you stopped; everything you did so far is above. Your parent adds: Keep the draft.')
+      expect(host.text('complete-subagent:outages', parent)).toBe('')
+
+      // Both refused it before it finished a turn: nothing is left, and the parent is told so.
+      await host.emit('session/event', child.session, turnEnd({ kind: 'error', error: { code: 'RATE_LIMIT', message: 'slow down' } }))
+      expect(host.text('complete-subagent:outages', parent)).toContain('Every listed model has refused it, so it cannot go on now')
+      await host.emit('session/event', child.session, turnEnd({ kind: 'completed' }))
+      expect(host.text('complete-subagent:outages', parent)).toBe('')
+      await expect(host.call('switch_child_model', parent, { agent_id: child.id, model: 'ds/pro' })).resolves.toMatchObject({ model: 'ds/pro' })
+    })
+
+    it('gives a child the host put away its new model as it comes back, before its first step', async () => {
+      const { host, parent, child } = await stopped()
+      host.putAway(child.id)
+      await host.call('switch_child_model', parent, { agent_id: child.id, model: 'ds/flash' })
+      const back = selector()
+      const returning: AgentLike = { ...child, model: back.model }
+      await host.emit('agent/created', { agent: returning, source: 'resume' })
+      // No effort named: the model's own default, which its listed efforts allow.
+      expect(back.selected).toEqual([{ provider: 'ds', model: 'flash' }])
+      await host.emit('agent/created', { agent: returning, source: 'resume' })
+      expect(back.selected).toHaveLength(1)
+    })
+
+    it('switches through the session controller on a host without agent.model (0.2.1-rc.5)', async () => {
+      const { host, parent, child } = await stopped({ legacy: true })
+      expect(host.visible('switch_child_model', parent)).toBe(true)
+      await host.call('switch_child_model', parent, { agent_id: child.id, model: 'ds/flash', reasoning_effort: 'low' })
+      expect(host.controllerSelections).toEqual([[child.id, { provider: 'ds', model: 'flash', reasoningEffort: 'low' }]])
     })
   })
 
@@ -779,6 +1030,118 @@ describe('the plugin', () => {
       apply(host.ctx as never, config([], ['dsh-assisstant']) as never)
       await expect(host.listener('agent/pre-step')({ agent: parentAgent('no-context', root) }, async () => 'entered')).resolves.toBe('entered')
       expect(host.warnings.join('\n')).toMatch(/tool filter/u)
+    })
+  })
+
+  describe('a copy another package carries', () => {
+    const OPTIONS = { presets: ['talk', 'work'], childPreset: 'work', maxDepth: 2, withhold: { talk: ['delegate_fork'] } }
+    const running: (() => void)[] = []
+    afterEach(() => { for (const stop of running.splice(0)) stop() })
+    /** A host with an embedded copy for two presets, and an installed one beside it loaded before or after. */
+    const setup = (options: { legacy?: boolean; installed?: 'before' | 'after' }) => {
+      const root = tempDir()
+      const data = tempDir()
+      const host = fakeHost(root, { legacy: options.legacy })
+      running.push(host.dispose)
+      if (options.installed === 'before') apply(host.ctx as never, config() as never)
+      const copy = embed(host.ctx as never, { ...OPTIONS, dataDirectory: data })
+      if (copy === undefined) throw new Error('the copy did not start')
+      const talk = host.presetScope('talk')
+      const work = host.presetScope('work')
+      copy.mount(talk.ctx as never)
+      copy.mount(work.ctx as never)
+      copy.setChildModels([{ provider: 'ds', model: 'pro' }])
+      if (options.installed === 'after') apply(host.ctx as never, config() as never)
+      const create = async (id: string, preset: string) => {
+        const agent = host.live(parentAgent(id, root), preset)
+        await host.emit('agent/created', { agent, source: 'new' })
+        return agent
+      }
+      return { root, data, host, copy, talk, work, create }
+    }
+
+    it('registers only in the presets it is given, keeps its files there, and provides no service', async () => {
+      const { root, data, host, talk, work, create } = setup({})
+      expect(host.tools.size).toBe(0)
+      expect(host.providers.size).toBe(0)
+      expect(host.service()).toBeUndefined()
+      expect([...talk.tools.keys()].sort()).toEqual([...work.tools.keys()].sort())
+      const parent = await create('p1', 'talk')
+      for (const tool of PARENT_TOOLS) expect(host.visible(tool, parent), tool).toBe(tool !== 'delegate_fork')
+      const normal = await create('n1', 'standard')
+      for (const tool of ALL_TOOLS) expect(host.visible(tool, normal), tool).toBe(false)
+
+      await host.call('delegate', parent, { description: 'Write docs', prompt: 'go', cwd: 'sub' })
+      const [{ spec, policyAtCreation }] = host.started
+      expect(spec).toMatchObject({ agentPreset: 'work', agentOptions: { provider: 'ds', model: 'pro' }, maxDepth: 2 })
+      expect(policyAtCreation.workspaceRoot).toBe(join(root, 'sub'))
+      expect(existsSync(join(data, 'children', `${spec.childId}.json`))).toBe(true)
+      expect(existsSync(defaultStoreDirectory())).toBe(false)
+      const child = host.agent(spec.childId)
+      expect(work.texts.get('complete-subagent:child')?.text({ agent: child })).toContain(join(root, 'sub'))
+      // One broker for both presets: the worker asks in one, the parent answers in the other.
+      expect(host.visible('request_write_access', child)).toBe(true)
+      const asked = host.call('request_write_access', child, { paths: [join(root, 'other')], reason: 'needed' })
+      await vi.waitFor(() => expect(talk.texts.get('complete-subagent:requests')?.text({ agent: parent })).toContain('other'))
+      const id = /\bwr-\w+/u.exec(talk.texts.get('complete-subagent:requests')?.text({ agent: parent }) ?? '')?.[0]
+      await host.call('answer_write_request', parent, { request_id: id, decision: 'deny' })
+      await asked
+    })
+
+    for (const legacy of [false, true]) {
+      for (const installed of ['before', 'after'] as const) {
+        it(`never meets an installed copy loaded ${installed} it${legacy ? ' on a host without conditional tools (0.2.1-rc.5)' : ''}`, async () => {
+          const { root, host, talk, create } = setup({ legacy, installed })
+          const parent = await create('p1', 'talk')
+          const normal = await create('n1', 'standard')
+          for (const tool of PARENT_TOOLS) {
+            expect(host.visible(tool, parent), tool).toBe(tool !== 'delegate_fork')
+            expect(host.visible(tool, normal), tool).toBe(true)
+          }
+          // Each runs its own copy: the assistant's children on the child preset, a normal session's on its own.
+          await host.call('delegate', parent, { description: 'a', prompt: 'go', cwd: 'a' })
+          await host.call('delegate', normal, { description: 'b', prompt: 'go', cwd: 'b' })
+          const [own, other] = host.started.map(entry => entry.spec)
+          const presetOf = (spec: ActivationSpecLike | undefined) => legacy ? spec?.request.agentPreset : spec?.agentPreset
+          expect(presetOf(own)).toBe('work')
+          expect(presetOf(other)).toBeUndefined()
+          expect(new BindingStore(defaultStoreDirectory()).get(own?.childId ?? '')).toBeUndefined()
+          expect(new BindingStore(defaultStoreDirectory()).get(other?.childId ?? '')?.workspace).toBe(join(root, 'b'))
+          const worker = host.agent(own?.childId ?? '')
+          expect(host.resolve(worker).workspaceRoot).toBe(join(root, 'a'))
+          expect(host.visible('request_write_access', worker)).toBe(true)
+          // The installed copy has no text for the assistant's agents.
+          expect(host.text('complete-subagent:child', worker)).toBe('')
+          expect(talk.tools.size).toBe(8)
+          expect(host.warnings).toEqual([])
+        })
+      }
+    }
+
+    it('takes its registrations out with a preset\'s context or with itself, and hands its presets back', async () => {
+      const { root, host, copy, talk, work, create } = setup({ installed: 'after' })
+      talk.end()
+      expect(talk.tools.size + talk.texts.size).toBe(0)
+      expect(work.tools.size).toBe(8)
+      copy.mount(talk.ctx as never)
+      expect(talk.tools.size).toBe(8)
+      const parent = await create('p1', 'talk')
+      await host.call('delegate', parent, { description: 'a', prompt: 'go', cwd: 'a' })
+      const worker = host.agent(host.started[0]?.spec.childId ?? '')
+      host.dispose()
+      expect(work.tools.size + work.texts.size + talk.tools.size + talk.texts.size).toBe(0)
+      expect(host.resolve(worker).workspaceRoot).toBe(root)
+      copy.mount(talk.ctx as never)
+      expect(talk.tools.size).toBe(0)
+      const later = fakeHost(root)
+      apply(later.ctx as never, config() as never)
+      expect(later.visible('delegate', later.live(parentAgent('p2', root), 'talk'))).toBe(true)
+    })
+
+    it('does not start on a host that cannot carry the fence', () => {
+      const host = fakeHost(tempDir(), { ownResolve: true })
+      expect(embed(host.ctx as never, { ...OPTIONS, dataDirectory: tempDir() })).toBeUndefined()
+      expect(host.warnings.join('\n')).toMatch(/disabled/u)
     })
   })
 

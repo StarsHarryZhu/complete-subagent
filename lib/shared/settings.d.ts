@@ -56,6 +56,12 @@ export declare function readPresets(value: unknown): string[];
  */
 export declare function readChildPreset(value: unknown): string | undefined;
 /**
+ * Read a stored depth limit.
+ * @param value - the stored `maxDepth` field.
+ * @returns a whole number above 0, or undefined when the host's own limit applies.
+ */
+export declare function readMaxDepth(value: unknown): number | undefined;
+/**
  * Read the stored `ownModel` flag.
  * @param value - the stored field.
  * @returns false only when the field says so.

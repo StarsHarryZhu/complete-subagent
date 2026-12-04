@@ -12,9 +12,14 @@
  * model is the first one, an effort-only call sets that model's effort, and an
  * omitted effort never comes from the parent, even when the parent runs the
  * same model. An empty list leaves the rules above.
+ *
+ * The description lists each model with its note from the model notes table
+ * (`notes.ts`), names the models without one, and tells the parent to have
+ * those researched by a child with web search and to record what it finds.
  * @module complete-subagent/host/models
  */
 import type { ChildModel } from '../shared/settings.ts';
+import type { ModelNote } from './notes.ts';
 import type { AgentLike, LlmLike } from './types.ts';
 /** A route with its provider and model known. */
 export interface Route {
@@ -36,6 +41,18 @@ export interface ModelRequest {
  */
 export declare function routeOf(agent: AgentLike): Route | undefined;
 /**
+ * The efforts a child on one model may run: the listed ones, else every one the model advertises.
+ * @param route - the model.
+ * @param listed - the efforts the settings list for it.
+ * @param llm - the LLM runtime.
+ * @param signal - aborts the lookup.
+ * @returns the effort ids, empty for a model without selectable efforts.
+ */
+export declare function offeredEfforts(route: {
+    readonly provider: string;
+    readonly model: string;
+}, listed: readonly string[], llm: LlmLike, signal?: AbortSignal): Promise<readonly string[]>;
+/**
  * Validate one call's model and effort and turn them into child options.
  * @param options - the parent, the settings list, the call's fields, the LLM runtime, and the `ownModel` rule.
  * @returns the child's route, or undefined when the call selects nothing and the child inherits the parent's route.
@@ -51,9 +68,16 @@ export declare function chooseRoute(options: {
     readonly ownModel?: boolean;
 }): Promise<Route | undefined>;
 /**
+ * One model's note as the line under its entry.
+ * @param note - the stored note.
+ * @returns the indented line.
+ */
+export declare function noteLine(note: ModelNote): string;
+/**
  * The model-selection paragraph of a delegation tool's description.
  * @param models - the settings list.
  * @param ownModel - false keeps the child off the parent's own model when models are listed.
+ * @param noteOf - the stored note on a model, shown under its entry.
  * @returns the text the parent reads.
  */
-export declare function describeModels(models: readonly ChildModel[], ownModel?: boolean): string;
+export declare function describeModels(models: readonly ChildModel[], ownModel?: boolean, noteOf?: (model: string) => ModelNote | undefined): string;

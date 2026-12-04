@@ -158,12 +158,15 @@ export function patchResolve(
   if (prototype === null || typeof original !== 'function') {
     throw new Error('sandboxPolicy.resolve is not a prototype method; this host version is not supported')
   }
+  let active = true
   const patched = function resolve(this: unknown, request?: SandboxPolicyRequest): SandboxPolicy {
     const policy = (original as (request?: SandboxPolicyRequest) => SandboxPolicy).call(this, request)
-    return narrow(policy, request ?? {})
+    return active ? narrow(policy, request ?? {}) : policy
   }
   prototype.resolve = patched
   return () => {
+    // Another copy may have wrapped this wrapper since; it then stays in place and passes everything through.
+    active = false
     if (prototype.resolve === patched) prototype.resolve = original
   }
 }

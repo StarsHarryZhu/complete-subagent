@@ -13,6 +13,7 @@
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools';
 import type { ChildModel } from '../shared/settings.ts';
 import type { AccessDeps } from './access.ts';
+import type { ModelNotes } from './notes.ts';
 import type { AgentLike, DelegateTool, LlmLike, SubagentsLike } from './types.ts';
 /** What the delegation tools read. */
 export interface DelegateDeps extends AccessDeps {
@@ -25,10 +26,16 @@ export interface DelegateDeps extends AccessDeps {
     readonly childPreset?: string;
     /** False keeps a `delegate` child off the parent's own model when models are listed. */
     readonly ownModel?: boolean;
+    /** The model notes table, shown under each listed model. */
+    readonly notes?: ModelNotes;
+    /** Depth limit of this copy; undefined uses the host's setting. */
+    readonly maxDepth?: number;
 }
 /**
  * Build one delegation tool for the current settings. The model list is fixed
  * into the schema, so the entry rebuilds the tools when the settings change.
+ * The model notes are not: the description reads them whenever the host
+ * projects the schema, so a note shows from the parent's next step.
  * @param tool - which tool.
  * @param models - the settings' model list.
  * @param deps - shared state and services.
@@ -37,11 +44,13 @@ export interface DelegateDeps extends AccessDeps {
 export declare function createDelegateTool(tool: DelegateTool, models: readonly ChildModel[], deps: DelegateDeps): ToolDefinition;
 /**
  * Whether an agent may delegate on a backend now: the backend is registered
- * and the agent is below the user's depth limit. A limit that cannot be read
- * leaves the tool visible; the runtime then rejects the start.
+ * and the agent is below the depth limit, this copy's own or else the user's.
+ * A limit that cannot be read leaves the tool visible; the runtime then
+ * rejects the start.
  * @param subagents - the subagent runtime.
  * @param tool - which tool.
  * @param agent - the would-be parent.
+ * @param configured - this copy's depth limit; undefined uses the host's setting.
  * @returns true when the tool should be offered.
  */
-export declare function canStart(subagents: SubagentsLike, tool: DelegateTool, agent: AgentLike): boolean;
+export declare function canStart(subagents: SubagentsLike, tool: DelegateTool, agent: AgentLike, configured?: number): boolean;

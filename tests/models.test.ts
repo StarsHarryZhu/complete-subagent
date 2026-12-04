@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { chooseRoute, describeModels, routeOf } from '../src/host/models.ts'
+import { chooseRoute, describeModels, offeredEfforts, routeOf } from '../src/host/models.ts'
+import type { ModelNote } from '../src/host/notes.ts'
 import type { ChildModel } from '../src/shared/settings.ts'
 import type { AgentLike, LlmLike, RouteLike } from '../src/host/types.ts'
 
@@ -152,5 +153,42 @@ describe('describeModels', () => {
     expect(text).toContain('- ds/pro: efforts high, max')
     expect(text).toContain('- ds/mini: any effort it supports')
     expect(text).toContain('first listed effort')
+  })
+
+  const NOTE: ModelNote = {
+    model: 'ds/pro',
+    strengths: 'Careful reasoning and long code',
+    weaknesses: 'Slow; twice the price of mini.',
+    efforts: { light: 'high', hard: 'max' },
+    sources: ['https://example.com/pro'],
+    checked: '2026-11-30',
+  }
+
+  it('shows each model\'s note under it and asks for research on the models without one', () => {
+    for (const ownModel of [true, false]) {
+      const text = describeModels([PRO, MINI], ownModel, model => model === 'ds/pro' ? NOTE : undefined)
+      expect(text).toContain('- ds/pro: efforts high, max\n  Notes (checked 2026-11-30). Strong at: Careful reasoning and long code. '
+        + 'Weak at: Slow; twice the price of mini. Effort: light work high, hard work max.')
+      expect(text).toContain('No notes yet on ds/mini.')
+      expect(text).toContain('one research child that can search the web')
+      expect(text).toContain('`model_notes_set`')
+      expect(text).toContain('more than 90 days ago')
+      expect(text).not.toContain('example.com')
+    }
+    const complete = describeModels([PRO], false, () => NOTE)
+    expect(complete).not.toContain('No notes yet')
+    expect(complete).toContain('Choose each child\'s model and effort from these notes.')
+  })
+
+  it('says nothing about notes when no model is listed', () => {
+    expect(describeModels([], true, () => NOTE)).not.toContain('Notes')
+  })
+})
+
+describe('offeredEfforts', () => {
+  it('takes the listed efforts, else what the model advertises', async () => {
+    const { llm } = fakeLlm(['low', 'max'])
+    expect(await offeredEfforts(PRO, PRO.reasoningEfforts, llm)).toEqual(['high', 'max'])
+    expect(await offeredEfforts(MINI, [], llm)).toEqual(['low', 'max'])
   })
 })
